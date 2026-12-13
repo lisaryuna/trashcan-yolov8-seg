@@ -1,0 +1,8 @@
+UPDATE TAMPILAN TRASHCAN VISION STUDIO
+1. Tutup Streamlit (Ctrl+C pada CMD).
+2. Cadangkan app.py, config.toml dan JALANKAN_STREAMLIT.bat lama.
+3. Ekstrak ZIP ke C:\TrashCAN_Streamlit. Timpa app.py, JALANKAN_STREAMLIT.bat, requirements.txt dan .streamlit/config.toml.
+4. Pertahankan semua bobot model E1-E5 yang sudah ada. Aplikasi menerima best_E1.pt atau best_E1(1).pt, demikian pula E2-E5. Jangan mengganti E4 dengan best.pt (file lama identik E1 pada berkas yang dikirim).
+5. Jalankan JALANKAN_STREAMLIT.bat. Jika belum ada dependensi, gunakan environment Python yang sama dengan sebelumnya untuk pip install -r requirements.txt.
+6. Pilih E4, unggah citra beserta TXT anotasi, dan klik Jalankan segmentasi. Halaman Hasil validasi E1-E5 dapat dibuka dari sidebar tanpa unggah citra.
+7. Untuk metrik E5 per kelas, salin CSV asli comparison_five_experiments_per_class_validation.csv ke folder app.py atau results/validation. Jangan mengisi nilai yang belum ada dengan perkiraan.

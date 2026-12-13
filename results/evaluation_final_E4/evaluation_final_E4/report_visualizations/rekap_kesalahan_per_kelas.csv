@@ -1,0 +1,3 @@
+Kelas,Citra dengan GT kelas,Citra tanpa GT kelas,Citra GT kelas tanpa prediksi kelas,Citra tanpa GT kelas dengan prediksi kelas,Citra GT dan prediksi kelas tanpa irisan,Citra dengan FP piksel,Citra dengan FN piksel,FP piksel total,FN piksel total
+trash_rope,12,428,11,47,0,48,12,217713,64430
+trash_net,11,429,6,20,0,25,11,139925,43063

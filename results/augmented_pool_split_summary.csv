@@ -1,0 +1,4 @@
+split,pool_files,parents,videos,positive_files,augmented_files
+test,1222,440,27,380,782
+train,9922,3593,179,3040,6329
+val,2690,958,51,860,1732

@@ -1,0 +1,2 @@
+Model,Perangkat,Confidence,Precision Mask (%),Recall Mask (%),mAP50 Mask (%),mAP50-95 Mask (%),Inferensi (ms/citra)
+E4 - YOLOv8s-Seg,CPU,0.001,36.3938756866717,18.181818181818183,24.36528218195442,7.764352013870939,532.7099419818085

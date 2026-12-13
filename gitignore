@@ -1,0 +1,19 @@
+# Lingkungan Python dan cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.env
+.env.*
+.streamlit/secrets.toml
+# Dataset dan training artifacts lokal (hasil ringkasan tetap diunggah)
+/images/
+/labels/
+/dataset/
+/datasets/
+/runs/
+/best.pt
+*.zip
+Thumbs.db
+.DS_Store

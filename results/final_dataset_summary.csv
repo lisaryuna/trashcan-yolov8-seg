@@ -1,0 +1,4 @@
+split,files,parents,videos,positives,augmented,negatives
+test,440,440,27,19,0,421
+train,3000,392,107,2760,2749,240
+val,958,958,51,43,0,915
