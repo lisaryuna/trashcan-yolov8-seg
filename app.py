@@ -3,6 +3,7 @@ import time
 import hashlib
 import io
 import zipfile
+from threading import RLock
 from html import escape
 
 import cv2
@@ -71,6 +72,9 @@ COLORS = {0: (49, 170, 255), 1: (65, 220, 146)}  # RGB
 
 @st.cache_resource(max_entries=1)
 def load_model(path, modified):
+    with open(path,'rb') as f:
+        if f.read(40).startswith(b'version https://git-lfs.github.com/spec'):
+            raise ValueError('File bobot masih berupa pointer Git LFS, bukan model. Unduh bobot asli dengan git lfs pull.')
     model = YOLO(str(path))
     names = model.names
     if model.task != 'segment' or dict(names) != NAMES:
@@ -466,16 +470,21 @@ def extract_instances(result, h, w, image_name):
             instances.append({'cls':cls,'conf':float(score),'box':tuple(np.rint(box).astype(int))})
     return masks, records, instances
 
+@st.cache_resource
+def inference_lock():
+    return RLock()
+
 def run_inference(rgb, exp, conf):
-    path=weight_path(exp)
-    model=load_model(path,path.stat().st_mtime_ns)
-    t=time.perf_counter()
-    input_rgb=prep_image(rgb,exp)
-    clahe_ms=(time.perf_counter()-t)*1000 if exp_config(exp)['clahe'] else 0.0
-    start=time.perf_counter()
-    result=model.predict(source=cv2.cvtColor(input_rgb,cv2.COLOR_RGB2BGR),imgsz=exp_config(exp)['imgsz'],conf=conf,device='cpu',retina_masks=True,verbose=False)[0]
-    elapsed=(time.perf_counter()-start)*1000
-    return result, elapsed, clahe_ms
+    with inference_lock():
+        path=weight_path(exp)
+        model=load_model(path,path.stat().st_mtime_ns)
+        t=time.perf_counter()
+        input_rgb=prep_image(rgb,exp)
+        clahe_ms=(time.perf_counter()-t)*1000 if exp_config(exp)['clahe'] else 0.0
+        start=time.perf_counter()
+        result=model.predict(source=cv2.cvtColor(input_rgb,cv2.COLOR_RGB2BGR),imgsz=exp_config(exp)['imgsz'],conf=conf,device='cpu',retina_masks=True,verbose=False)[0]
+        elapsed=(time.perf_counter()-start)*1000
+        return result, elapsed, clahe_ms
 
 def compare_experiments(rgb, gt_masks, image_name, selected_exps, conf, key, run, mode):
     h,w=rgb.shape[:2]
@@ -544,7 +553,7 @@ def compare_experiments(rgb, gt_masks, image_name, selected_exps, conf, key, run
     section(3,'Ringkasan perbandingan')
     summary=pd.DataFrame(summaries)
     toolbar('Prediksi dan waktu inferensi',summary,'perbandingan_prediksi.csv','cmp_summary')
-    st.caption('Waktu adalah hasil inferensi CPU lokal, bukan benchmark GPU training. Rerata confidence hanya dari objek terprediksi dan tidak menunjukkan kualitas mask.')
+    st.caption('Waktu adalah hasil inferensi CPU perangkat yang menjalankan aplikasi, bukan benchmark GPU training. Rerata confidence hanya dari objek terprediksi dan tidak menunjukkan kualitas mask.')
     files['perbandingan_prediksi.csv']=csv_bytes(summary)
     section(4,'Evaluasi kualitas mask per eksperimen')
     if metrics:
@@ -563,7 +572,7 @@ def compare_experiments(rgb, gt_masks, image_name, selected_exps, conf, key, run
     archive=io.BytesIO()
     with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:
         for name,data in files.items(): z.writestr(name,data)
-        z.writestr('KETERANGAN.txt',f'Citra: {image_name}\nEksperimen: {", ".join(outputs)}\nConfidence: {conf:.2f}\nCPU lokal. Evaluasi per citra, bukan mAP dataset.\n')
+        z.writestr('KETERANGAN.txt',f'Citra: {image_name}\nEksperimen: {", ".join(outputs)}\nConfidence: {conf:.2f}\nCPU perangkat yang menjalankan aplikasi. Evaluasi per citra, bukan mAP dataset.\n')
     st.download_button('↓ Unduh seluruh perbandingan (ZIP)',archive.getvalue(),f'{Path(image_name).stem}_perbandingan.zip','application/zip',type='primary',key='cmp_zip')
 
 def show_validation():
@@ -600,10 +609,165 @@ def show_validation():
     st.caption('Sumber: evaluasi validation notebook E1–E5 (958 citra per eksperimen), evaluator Ultralytics 8.4.220. E5 menggunakan citra CLAHE. Bukan inferensi dashboard per citra. E4 memperoleh Mask mAP50–95 tertinggi. N/A: data belum tersedia di aplikasi.')
 
 
+
+# Data asli hasil notebook bagian 25 dan evaluasi 29.1–29.2.
+RESULT_ROOTS = (ROOT / 'results' / 'evaluation_final_E4',
+                ROOT / 'results' / 'evaluation_final_E4' / 'evaluation_final_E4',
+                ROOT / 'evaluation_final_E4')
+
+def result_file(name):
+    return next((base / name for base in RESULT_ROOTS if (base / name).is_file()), None)
+
+BEST_SAMPLE_NAME = 'train_4826_view00.jpg'
+DEMO_NAMES = {
+    'train_4826_view00': 'Jaring · contoh terbaik E4',
+    'val_6538_view00': 'Tali · contoh false negative E4',
+    'train_443_view00': 'Tali · contoh false positive E4 (tanpa GT tali)',
+    'train_5863_view00': 'Jaring · contoh false negative E4',
+    'train_3500_view00': 'Jaring · contoh false positive E4 (tanpa GT jaring)',
+}
+
+def find_demo_samples():
+    demos = {}
+    # Prefer the original image and its exact YOLO polygon annotation, if supplied.
+    image_dir, label_dir = ROOT / 'samples' / 'images', ROOT / 'samples' / 'labels'
+    if image_dir.is_dir():
+        for p in sorted(image_dir.iterdir()):
+            gt = label_dir / (p.stem + '.txt')
+            if p.is_file() and p.suffix.lower() in ('.jpg','.jpeg','.png') and gt.is_file():
+                demos[p.stem] = ('polygon', p, gt)
+    # Notebook saves the original decoded image and a lossless class-color GT mask.
+    # The selected example has exactly one GT instance (net), so the raster also
+    # preserves the original GT instance count. Do not infer labels from overlays.
+    original = result_file('poster/01_citra_asli.png')
+    gt = result_file('poster/05_ground_truth_mask.png')
+    if original and gt and Path(BEST_SAMPLE_NAME).stem not in demos:
+        demos[Path(BEST_SAMPLE_NAME).stem] = ('raster', original, gt)
+    return dict(sorted(demos.items(), key=lambda item: (item[0] != Path(BEST_SAMPLE_NAME).stem, item[0])))
+
+
+def load_demo(entry):
+    kind, image_path, label_path = entry
+    raw = image_path.read_bytes()
+    with Image.open(io.BytesIO(raw)) as image:
+        rgb = np.array(ImageOps.exif_transpose(image).convert('RGB'))
+    h,w = rgb.shape[:2]
+    if h*w > 24000000:
+        raise ValueError('Maksimum 24 megapiksel.')
+    if kind == 'polygon':
+        return image_path.name, raw, rgb, read_gt(label_path.read_bytes(), h, w)
+    with Image.open(label_path) as image:
+        raster = np.array(image.convert('RGB'))
+    if raster.shape != rgb.shape or h*w != 129600:
+        raise ValueError('Ukuran raster GT tidak cocok dengan contoh asli notebook.')
+    # PNG saved by cv2.imwrite from BGR: RGB matches COLORS in this app.
+    masks = [(cls, np.all(raster == np.array(color,dtype=np.uint8),axis=-1)) for cls,color in COLORS.items()]
+    known = np.all(raster == 0,axis=-1)
+    for _,m in masks:
+        known |= m
+    if not known.all() or int(masks[0][1].sum()) != 0 or int(masks[1][1].sum()) != 3052:
+        raise ValueError('Mask GT berbeda dari hasil notebook (0 piksel tali dan 3.052 piksel jaring). Gunakan pasangan JPG/TXT asli.')
+    return BEST_SAMPLE_NAME, raw, rgb, [(cls,m) for cls,m in masks if m.any()]
+
+
+def read_result_csv(name):
+    path = result_file(name)
+    if path is None:
+        st.info(f'Berkas hasil belum ditemukan: {name}. Letakkan di results/evaluation_final_E4/.')
+        return None, None
+    try:
+        return pd.read_csv(path), path
+    except Exception as exc:
+        st.warning(f'CSV {name} tidak dapat dibaca: {exc}')
+        return None, None
+
+
+def show_final_test():
+    section(1,'Pengujian akhir model E4')
+    st.markdown('E4 dipilih karena memiliki **Mask mAP50–95 validation tertinggi (8,73%)** pada lima eksperimen. Pengujian akhir dilakukan pada 440 citra test; hasil ini tersimpan dari notebook, bukan dihitung ulang saat dashboard dibuka.')
+    show_kpis([('Citra test','440','19 citra positif · 421 negatif'),('Mask mAP50','24,37%','Evaluasi tingkat instans'),('Mask mAP50–95','7,76%','Evaluasi tingkat instans'),('Inferensi CPU','502,99 ms','Rata-rata evaluasi piksel per citra')])
+    st.caption('Ringkasan di atas berasal dari output notebook final, bagian 25.2 dan 25.5. Ambang confidence minimum evaluator instans 0,001; evaluasi piksel dan fitur bentuk menggunakan 0,25. Waktu pada dashboard dapat berbeda sesuai perangkat.')
+    tabs = st.tabs(['Tingkat instans','Tingkat piksel','Fitur & waktu','Contoh visual'])
+    with tabs[0]:
+        for name,title in [('final_test_summary.csv','Ringkasan evaluator instans'),('final_test_per_class.csv','AP per kelas')]:
+            df,path = read_result_csv(name)
+            if df is not None:
+                toolbar(title,df,name,'final_'+name)
+        st.caption('AP adalah hasil pencocokan instans dan kurva precision-recall, bukan IoU satu citra. Confidence minimum 0,001 tidak berarti seluruh prediksi dipakai pada satu ambang operasi.')
+    with tabs[1]:
+        df,path = read_result_csv('final_pixel_summary.csv')
+        if df is not None:
+            required = ['Kelas','Precision','Recall','IoU','Dice','TP','TN','FP','FN','MSE','PSNR','SSIM']
+            if set(required).issubset(df.columns):
+                main = df[['Kelas','Precision','Recall','IoU','Dice']].copy()
+                for c in main.columns[1:]:
+                    main[c] = pd.to_numeric(main[c],errors='coerce') * 100
+                main.columns = ['Kelas','Precision (%)','Recall (%)','IoU (%)','Dice (%)']
+                table(main,digits=2)
+                st.bar_chart(main.set_index('Kelas').T)
+                st.markdown('**Confusion matrix — jumlah piksel seluruh test**')
+                table(df[['Kelas','TP','TN','FP','FN']])
+                st.markdown('**Metrik tambahan**')
+                table(df[['Kelas','MSE','PSNR','SSIM'] + (['SSIM aktif'] if 'SSIM aktif' in df.columns else [])])
+                download('↓ CSV piksel asli',path.read_bytes(),path.name,'text/csv','final_pixel_raw')
+            else:
+                st.warning('Kolom CSV piksel tidak sesuai notebook final.')
+        st.caption('Confidence 0,25. Precision, Recall, IoU dan Dice dihitung dari agregat TP/FP/FN piksel per kelas; MSE dan PSNR dari agregat, SSIM adalah rata-rata per citra. Latar belakang dominan dapat membuat SSIM tinggi walaupun segmentasi objek lemah.')
+    with tabs[2]:
+        shape,path = read_result_csv('final_shape_features.csv')
+        if shape is not None:
+            cols = ['Area (px2)','Perimeter (px)','Aspect Ratio']
+            if set(['Kelas',*cols]).issubset(shape.columns):
+                shape_summary=shape.groupby('Kelas')[cols].mean().reset_index()
+                shape_summary.insert(1,'Jumlah instans',shape.groupby('Kelas').size().reindex(shape_summary.Kelas).to_numpy())
+                table(shape_summary)
+                download('↓ CSV fitur asli',path.read_bytes(),path.name,'text/csv','final_shape_raw')
+            else:
+                st.warning('Kolom CSV fitur bentuk tidak sesuai notebook final.')
+        st.caption('Fitur diukur pada seluruh instans prediksi (termasuk kemungkinan false positive). Satuan piksel, bukan ukuran fisik.')
+        times,path = read_result_csv('final_inference_time.csv')
+        if times is not None and 'Inferensi (ms)' in times:
+            v=pd.to_numeric(times['Inferensi (ms)'],errors='coerce').dropna()
+            if len(v):
+                table(pd.DataFrame([{'Jumlah citra':len(v),'Rata-rata (ms)':v.mean(),'Median (ms)':v.median(),'Minimum (ms)':v.min(),'Maksimum (ms)':v.max()}]),digits=2)
+            download('↓ CSV waktu asli',path.read_bytes(),path.name,'text/csv','final_time_raw')
+    with tabs[3]:
+        panels=[('01_citra_asli.png','Citra asli'),('03_prediksi.png','Prediksi E4'),('02_mask_instans.png','Mask instans'),('04_ground_truth.png','Ground truth')]
+        for i in range(0,4,2):
+            for col,(name,title) in zip(st.columns(2),panels[i:i+2]):
+                with col:
+                    path=result_file('poster/'+name)
+                    if path:
+                        st.image(str(path),caption=title,use_container_width=True)
+                    else:
+                        st.caption(f'{title} belum tersedia.')
+        st.info('Contoh terbaik jaring: train_4826_view00.jpg — IoU 87,68% dan Dice 93,44% pada hasil historis E4. Ini satu contoh, bukan performa rata-rata test.')
+        st.markdown('**Coba inferensi ulang:** buka Analisis citra → Contoh siap pakai → Jalankan segmentasi.')
+    st.markdown('### Insight dan keterbatasan')
+    st.write('Hasil agregat menunjukkan bahwa jaring lebih mudah dikenali daripada tali (IoU 27,04% vs 0,26%). Tali yang tipis dan kontras rendah masih sering terlewat; false positive juga terjadi. E1 pernah diuji pada test sebagai evaluasi pendahuluan, sehingga independensi holdout akhir terbatas. Hasil penelitian belum cukup untuk aplikasi keselamatan penyelam.')
+    st.caption('Sumber: notebook final UAS, hasil 29.1–29.2 dan rekap bagian 25; berkas asli dalam results/evaluation_final_E4/.')
+
+
+def show_about():
+    section(1,'Tentang penelitian')
+    st.markdown('**Segmentasi Instans Sampah Bawah Laut yang Berpotensi Membahayakan Penyelam Menggunakan YOLOv8-Seg pada Dataset TrashCAN-Instance**')
+    st.caption('Noor Khalisa · Teknologi Informasi, Universitas Lambung Mangkurat · UAS Pengolahan Citra Digital')
+    st.write('Tali dan jaring di bawah laut berpotensi menyebabkan keterjeratan. Citra bawah laut memiliki kendala kontras dan bentuk objek tipis atau tidak beraturan. Prototipe ini mengidentifikasi kedua kelas secara visual, menghasilkan mask per instans, serta mengukur kualitas segmentasi jika anotasi tersedia.')
+    section(2,'Dataset dan alur penelitian')
+    show_kpis([('Citra sumber diaudit','4.991','214 positif · 4.777 negatif'),('Training','3.000','2.760 positif · 240 negatif'),('Validation','958','Citra sumber view00'),('Test','440','Citra sumber view00')])
+    st.caption('Pool kandidat augmentasi dibentuk sebelum pembagian kelompok video; seluruh versi citra mengikuti subset sumbernya. Audit tidak menemukan irisan video atau parent antarsubset.')
+    flow = ['Citra bawah laut + anotasi COCO','Audit data · konversi poligon YOLO · augmentasi','Pembagian berdasarkan video · audit data leakage','Pelatihan E1–E5 · evaluasi validation','E4 terpilih · evaluasi test','Mask instans · fitur bentuk · metrik evaluasi']
+    st.html('<div style="max-width:640px;margin:10px auto;text-align:center">'+'<div style="color:#087F8C;font-size:22px;line-height:1.2">↓</div>'.join('<div style="background:#DDF4FC;border:1px solid #8ac7d3;padding:10px;border-radius:9px;color:#103D53;font-weight:650">'+escape(t)+'</div>' for t in flow)+'</div>')
+    section(3,'Cara kerja segmentasi')
+    st.markdown('**Input citra → prapemrosesan → backbone → neck → head segmentasi → output mask, kelas, confidence dan bounding box.** Backbone mengekstrak fitur, neck menggabungkan fitur lintas skala, dan head segmentasi menghasilkan deteksi serta mask per instans. CLAHE hanya diterapkan pada masukan E5 sesuai konfigurasi eksperimen.')
+    st.markdown('[Dataset TrashCAN-Instance](https://doi.org/10.13020/g1gx-y834) · [Repository GitHub](https://github.com/lisaryuna/trashcan-yolov8-seg)')
+    st.caption('Prototipe edukasi. Confidence bukan tingkat bahaya dan bukan jaminan keselamatan penyelam.')
+
+
 with st.sidebar:
     st.html('<div class="tc-brandrow"><div class="tc-logo">≈</div><div><div class="tc-brand">Trash<span>CAN</span></div><div class="tc-overline">Vision Studio</div></div></div><div class="tc-muted">Ruang kerja analisis citra bawah laut</div>')
     st.divider()
-    page=st.radio('Ruang kerja',['Analisis citra','Hasil validasi E1–E5'],key='tc_page')
+    page=st.radio('Ruang kerja',['Analisis citra','Hasil validasi E1–E5','Hasil test E4','Tentang penelitian'],key='tc_page')
     st.divider()
     if page == 'Analisis citra':
         st.html('<div class="tc-sideheading"><i>01</i> Eksperimen & inferensi</div>')
@@ -615,7 +779,7 @@ with st.sidebar:
             selected_exps=[selected]
         else:
             ready=[x for x in EXPERIMENTS if weight_path(x).is_file()]
-            selected_exps=st.multiselect('Eksperimen yang dibandingkan',ready,default=ready,format_func=exp_label)
+            selected_exps=st.multiselect('Eksperimen yang dibandingkan',ready,default=([x for x in ['E4','E1'] if x in ready] or ready[:1]),format_func=exp_label)
             selected=selected_exps[0] if selected_exps else 'E4'
         cfg=exp_config(selected)
         WEIGHTS=weight_path(selected)
@@ -647,7 +811,7 @@ with st.sidebar:
                 status_rows.append(f'<div class="tc-model-row"><b>{exp}</b><span class="tc-{"ready" if available else "missing"}">{"Tersedia" if available else "Belum ada"}</span></div>')
             st.html('<div class="tc-model-list">'+''.join(status_rows)+'</div>')
             st.caption('Bobot best_E1.pt hingga best_E5.pt. Nama unduhan dengan (1) juga terbaca.')
-        st.caption('Perangkat inferensi: CPU lokal.')
+        st.caption('Perangkat inferensi: CPU perangkat yang menjalankan aplikasi.')
 
 st.html('''<div class="tc-hero"><div><div class="tc-overline">Pengolahan Citra Digital / Instance Segmentation</div><h1>TrashCAN Vision Studio</h1><p><strong>Segmentasi instans sampah bawah laut</strong> · Identifikasi visual tali dan jaring, ekstraksi fitur bentuk, serta evaluasi mask terhadap anotasi acuan.</p><div class="tc-tags"><span class="tc-modeltag">YOLOv8-Seg</span><span>TrashCAN-Instance</span><span>Analisis per citra</span></div></div><div class="tc-hero-mark" aria-hidden="true"><svg viewBox="0 0 80 80" fill="none"><rect x="9" y="9" width="62" height="62" rx="14" stroke="#b9e6f1" stroke-width="2.5" stroke-dasharray="5 5"/><path d="M17 51 Q28 36 39 51 T63 51 M17 60 Q28 45 39 60 T63 60" stroke="#36bdcd" stroke-width="3" stroke-linecap="round"/><path d="M24 36 L39 18 55 36 39 45Z" fill="#087f8c" stroke="#b9e6f1" stroke-width="2"/><circle cx="39" cy="30" r="4" fill="#b9e6f1"/></svg></div></div>''')
 
@@ -656,43 +820,68 @@ if page == 'Hasil validasi E1–E5':
     section(1,'Hasil validasi E1–E5')
     show_validation()
     st.stop()
+if page == 'Hasil test E4':
+    show_final_test()
+    st.stop()
+if page == 'Tentang penelitian':
+    show_about()
+    st.stop()
 
 section(1,'Input citra dan anotasi')
 with st.container(border=True):
-    a,b=st.columns(2,gap='medium')
-    with a:
-        imgfile=st.file_uploader('Citra bawah laut',type=['jpg','jpeg','png'])
-    with b:
-        label=st.file_uploader('Ground Truth YOLO-Seg (opsional)',type=['txt'])
-    with st.expander('Cara menggunakan',expanded=False):
-        st.write('1. Pilih eksperimen di sidebar (E4 adalah model terpilih). 2. Unggah JPG/PNG dan, bila tersedia, TXT pasangan citra. 3. Jalankan segmentasi. 4. Buka fitur bentuk atau evaluasi mask di bawah hasil visual. Label kosong sah untuk citra negatif.')
+    demos = find_demo_samples()
+    source = st.radio('Sumber citra',['Contoh siap pakai','Unggah citra sendiri'],index=0 if demos else 1,horizontal=True,key='tc_source')
     if not selected_exps:
         st.info('Pilih eksperimen di sidebar.'); st.stop()
     missing=[x for x in selected_exps if not weight_path(x).is_file()]
     if missing:
-        st.warning('Bobot belum tersedia: '+', '.join(weight_path(x).name for x in missing)+'. Salin best.pt dari eksperimen terkait, atau pilih eksperimen lain.')
+        st.warning('Bobot belum tersedia: '+', '.join(weight_path(x).name for x in missing)+'. Salin bobot dari eksperimen terkait, atau pilih eksperimen lain.')
         st.stop()
-    if imgfile is None:
-        st.info('Mulai dengan mengunggah citra. Anotasi TXT opsional; diperlukan hanya untuk evaluasi mask terhadap ground truth.'); st.stop()
-    try:
-        im=ImageOps.exif_transpose(Image.open(imgfile))
-        w,h=im.size
-        if h*w>24000000: raise ValueError('Maksimum 24 megapiksel.')
-        rgb=np.array(im.convert('RGB'))
-        gt_masks=read_gt(label.getvalue(),h,w) if label is not None else None
-    except Exception as exc:
-        st.error(f'Input tidak dapat diproses: {exc}'); st.stop()
-    if label is not None and Path(label.name).stem!=Path(imgfile.name).stem:
-        st.warning('Nama gambar dan label berbeda. Pastikan keduanya pasangan yang benar.')
-        if not st.checkbox('Saya memastikan anotasi ini milik gambar tersebut.'):
+    if source == 'Contoh siap pakai':
+        if not demos:
+            st.info('Contoh belum tersedia. Simpan pasangan asli JPG/TXT di samples/images dan samples/labels, atau lengkapi folder results/evaluation_final_E4/poster dengan 01_citra_asli.png dan 05_ground_truth_mask.png dari notebook.')
             st.stop()
-    st.caption(f'{imgfile.name} · {w} × {h} px · '+('Ground Truth tersedia' if gt_masks is not None else 'Tanpa Ground Truth'))
-    key=(hashlib.sha256(imgfile.getvalue()).hexdigest(),tuple((x,str(weight_path(x)),weight_path(x).stat().st_mtime_ns,weight_path(x).stat().st_size) for x in selected_exps),conf,view_mode)
+        demo = st.selectbox('Pilih contoh test',list(demos),format_func=lambda x: DEMO_NAMES.get(x,x),key='tc_demo')
+        try:
+            image_name,image_raw,rgb,gt_masks=load_demo(demos[demo])
+            h,w=rgb.shape[:2]
+        except Exception as exc:
+            st.error(f'Contoh tidak dapat dimuat: {exc}'); st.stop()
+        st.caption('Citra test dan anotasi acuan asli penelitian. Inferensi dilakukan ulang memakai model dan confidence yang aktif.')
+        if demo == Path(BEST_SAMPLE_NAME).stem:
+            st.caption('Contoh terbaik jaring pada E4 historis; bukan contoh rata-rata kinerja test.')
+    else:
+        a,b=st.columns(2,gap='medium')
+        with a:
+            imgfile=st.file_uploader('Citra bawah laut',type=['jpg','jpeg','png'])
+        with b:
+            label=st.file_uploader('Ground Truth YOLO-Seg (opsional)',type=['txt'])
+        if imgfile is None:
+            st.info('Unggah citra atau pilih Contoh siap pakai. Anotasi TXT diperlukan hanya untuk evaluasi terhadap ground truth.'); st.stop()
+        try:
+            image_raw=imgfile.getvalue()
+            image_name=imgfile.name
+            with Image.open(io.BytesIO(image_raw)) as im:
+                im=ImageOps.exif_transpose(im)
+                w,h=im.size
+                if h*w>24000000: raise ValueError('Maksimum 24 megapiksel.')
+                rgb=np.array(im.convert('RGB'))
+            gt_masks=read_gt(label.getvalue(),h,w) if label is not None else None
+        except Exception as exc:
+            st.error(f'Input tidak dapat diproses: {exc}'); st.stop()
+        if label is not None and Path(label.name).stem!=Path(image_name).stem:
+            st.warning('Nama gambar dan label berbeda. Pastikan keduanya pasangan yang benar.')
+            if not st.checkbox('Saya memastikan anotasi ini milik gambar tersebut.'):
+                st.stop()
+    with st.expander('Cara menggunakan',expanded=False):
+        st.write('Pilih eksperimen di sidebar. Gunakan contoh siap pakai atau unggah JPG/PNG dan TXT pasangannya. Klik Jalankan segmentasi. Buka fitur bentuk dan evaluasi kualitas mask setelah hasil visual muncul. Label TXT kosong sah untuk gambar negatif.')
+    st.caption(f'{image_name} · {w} × {h} px · '+('Ground Truth tersedia' if gt_masks is not None else 'Tanpa Ground Truth'))
+    key=(hashlib.sha256(image_raw).hexdigest(),image_name,tuple((x,str(weight_path(x)),weight_path(x).stat().st_mtime_ns,weight_path(x).stat().st_size) for x in selected_exps),conf,view_mode)
     st.caption(f'Konfigurasi aktif: {resolution_label} · confidence {conf:.2f} · CPU')
     run=st.button('Jalankan perbandingan' if view_mode=='Perbandingan eksperimen' else 'Jalankan segmentasi',type='primary',use_container_width=True)
 
 if view_mode=='Perbandingan eksperimen':
-    compare_experiments(rgb,gt_masks,imgfile.name,selected_exps,conf,key,run,mode)
+    compare_experiments(rgb,gt_masks,image_name,selected_exps,conf,key,run,mode)
     st.stop()
 
 if run:
@@ -715,7 +904,7 @@ if saved is None or saved[0]!=key:
     st.info('Klik Jalankan segmentasi untuk memperoleh hasil dengan citra dan konfigurasi aktif. Hasil konfigurasi sebelumnya tidak ditampilkan.'); st.stop()
 _,result,elapsed,clahe_ms=saved
 try:
-    masks,records,instances=extract_instances(result,h,w,imgfile.name)
+    masks,records,instances=extract_instances(result,h,w,image_name)
 except Exception as exc:
     st.error(str(exc)); st.stop()
 
@@ -723,7 +912,7 @@ pred=overlay(rgb,masks,instances)
 seg=mask_canvas(masks,h,w)
 gt_overlay=overlay(rgb,gt_masks) if gt_masks is not None else None
 binary_mask,isolated=alternate_masks(rgb,masks)
-stem=f'{selected}_{Path(imgfile.name).stem}'
+stem=f'{selected}_{Path(image_name).stem}'
 views={'Mask berwarna':(seg,'mask','Warna kelas dan batas instans.'),'Mask biner':(binary_mask,'mask_biner','Putih: objek terprediksi.'),'Objek saja':(isolated,'objek_saja','Piksel asli di dalam mask.')}
 mask_image,mask_suffix,mask_caption=views[mode]
 files={}
@@ -765,7 +954,7 @@ st.caption('Prediksi berlabel dan mask instans adalah dua visualisasi dari infer
 if not records: st.warning('Tidak ada objek target terprediksi. Ini tidak berarti objek pasti tidak ada.')
 
 section(3,'Ringkasan hasil')
-st.caption(f'{exp_label(selected)} · {imgfile.name} · {imgsz} px · confidence {conf:.2f} · CPU')
+st.caption(f'{exp_label(selected)} · {image_name} · {imgsz} px · confidence {conf:.2f} · CPU')
 speed=result.speed
 infer=speed.get('inference',np.nan)
 rope_count=sum(c==0 for c,_ in masks)
@@ -774,7 +963,7 @@ show_kpis([('Total instans',len(records),'Seluruh objek terprediksi'),('Tali',ro
 chart_a,chart_b=st.columns(2,gap='medium')
 with chart_a: show_distribution(rope_count,net_count)
 with chart_b: show_timing(speed)
-timing=pd.DataFrame([{'Citra':imgfile.name,'Eksperimen':selected,'Bobot model':WEIGHTS.name,'CLAHE (ms)':clahe_ms,'Resolusi input':imgsz,'Ambang confidence':conf,'Perangkat':'CPU','Prapemrosesan (ms)':speed.get('preprocess',np.nan),'Inferensi (ms)':infer,'Pascapemrosesan (ms)':speed.get('postprocess',np.nan),'Total pemanggilan prediksi (ms)':elapsed,'Instans terprediksi':len(records),'Instans acuan':len(gt_masks) if gt_masks is not None else np.nan}])
+timing=pd.DataFrame([{'Citra':image_name,'Eksperimen':selected,'Bobot model':WEIGHTS.name,'CLAHE (ms)':clahe_ms,'Resolusi input':imgsz,'Ambang confidence':conf,'Perangkat':'CPU','Prapemrosesan (ms)':speed.get('preprocess',np.nan),'Inferensi (ms)':infer,'Pascapemrosesan (ms)':speed.get('postprocess',np.nan),'Total pemanggilan prediksi (ms)':elapsed,'Instans terprediksi':len(records),'Instans acuan':len(gt_masks) if gt_masks is not None else np.nan}])
 files[f'{stem}_waktu.csv']=csv_bytes(timing)
 with st.expander('Rincian waktu dan konfigurasi',expanded=False):
     toolbar('Waktu pemrosesan',timing,f'{stem}_waktu.csv','csv_timing','Waktu tiap tahap berasal dari Ultralytics. Total pemanggilan mencakup overhead inferensi, bukan training.')
@@ -788,7 +977,7 @@ if gt_masks is not None:
     rows=[]
     for cls in NAMES:
         g=combine(gt_masks,cls,h,w); p=combine(masks,cls,h,w)
-        rows.append({'Citra':imgfile.name,'Kelas':NAMES[cls],'Instans acuan':sum(c==cls for c,_ in gt_masks),'Instans prediksi':sum(c==cls for c,_ in masks),**metric_row(g,p)})
+        rows.append({'Citra':image_name,'Kelas':NAMES[cls],'Instans acuan':sum(c==cls for c,_ in gt_masks),'Instans prediksi':sum(c==cls for c,_ in masks),**metric_row(g,p)})
         error_images[cls]=error_map(g,p)
         files[f'{stem}_error_{NAMES[cls]}.png']=png_bytes(error_images[cls])
     metrics=pd.DataFrame(rows)
@@ -843,7 +1032,7 @@ section(6,'Simpan hasil')
 archive=io.BytesIO()
 with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:
     for name,data in files.items(): z.writestr(name,data)
-    z.writestr('KETERANGAN_HASIL.txt',f'Citra: {imgfile.name}\nEksperimen: {selected}\nModel: {WEIGHTS.name}\nCLAHE: {cfg["clahe"]}\nResolusi input: {imgsz} px\nConfidence: {conf:.2f}\nPerangkat: CPU\nEvaluasi piksel per citra, bukan mAP dataset.\nGround Truth: {"tersedia" if gt_masks is not None else "tidak tersedia"}\nPrototipe penelitian; bukan jaminan keselamatan penyelam.\n')
+    z.writestr('KETERANGAN_HASIL.txt',f'Citra: {image_name}\nEksperimen: {selected}\nModel: {WEIGHTS.name}\nCLAHE: {cfg["clahe"]}\nResolusi input: {imgsz} px\nConfidence: {conf:.2f}\nPerangkat: CPU\nEvaluasi piksel per citra, bukan mAP dataset.\nGround Truth: {"tersedia" if gt_masks is not None else "tidak tersedia"}\nPrototipe penelitian; bukan jaminan keselamatan penyelam.\n')
 left,right=st.columns([3,1.5],gap='medium')
 with left:
     st.caption(f'{len(files)+1} file tersedia · gambar resolusi asli, tabel fitur, waktu dan evaluasi (jika ada Ground Truth).')
